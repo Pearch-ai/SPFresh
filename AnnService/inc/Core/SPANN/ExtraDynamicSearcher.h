@@ -20,6 +20,7 @@
 #include <map>
 #include <cmath>
 #include <climits>
+#include <functional>
 #include <future>
 #include <numeric>
 #include <utility>
@@ -1274,7 +1275,63 @@ namespace SPTAG::SPANN {
         bool BuildIndex(std::shared_ptr<Helper::VectorSetReader>& p_reader, std::shared_ptr<VectorIndex> p_headIndex, Options& p_opt, COMMON::VersionLabel& p_versionMap, SizeType upperBound = -1) override {
             m_versionMap = &p_versionMap;
             m_opt = &p_opt;
+            return AssignPostings(p_reader, p_headIndex, upperBound,
+                [&](SizeType fullCount, std::vector<int>& postingListSize, Selection& selections, std::shared_ptr<VectorSet> fullVectors) {
+                    LOG(Helper::LogLevel::LL_Info, "SPFresh: initialize versionMap\n");
+                    m_versionMap->Initialize(fullCount, p_headIndex->m_iDataBlockSize, p_headIndex->m_iDataCapacity);
 
+                    LOG(Helper::LogLevel::LL_Info, "SPFresh: Writing values to DB\n");
+                    WriteDownAllPostingToDB(postingListSize, selections, fullVectors);
+
+                    m_postingSizes.Initialize((SizeType)(postingListSize.size()), p_headIndex->m_iDataBlockSize, p_headIndex->m_iDataCapacity);
+                    for (int i = 0; i < postingListSize.size(); i++) {
+                        m_postingSizes.UpdateSize(i, postingListSize[i]);
+                    }
+                    LOG(Helper::LogLevel::LL_Info, "SPFresh: Writing SSD Info\n");
+                    m_postingSizes.Save(m_opt->m_ssdInfoFile);
+                    LOG(Helper::LogLevel::LL_Info, "SPFresh: save versionMap\n");
+                    m_versionMap->Save(m_opt->m_deleteIDFile);
+                    return true;
+                });
+        }
+
+        // tpsql: writes the postings of a mutable index built from scratch straight to its
+        // RocksDB store, in the record layout EnableMutable produces from a static index.
+        // InitializeMutable must have sized the version map for p_vectorCount vectors and the
+        // posting record for every head of p_headIndex.
+        bool BuildMutablePostings(std::shared_ptr<Helper::VectorSetReader>& p_reader, std::shared_ptr<VectorIndex> p_headIndex, SizeType p_vectorCount) {
+            if (m_opt == nullptr || m_versionMap == nullptr) throw std::runtime_error("SPFresh mutable storage is not initialized");
+            return AssignPostings(p_reader, p_headIndex, p_vectorCount,
+                [&](SizeType fullCount, std::vector<int>& postingListSize, Selection& selections, std::shared_ptr<VectorSet> fullVectors) {
+                    if (fullCount != m_versionMap->GetVectorNum())
+                        throw std::runtime_error("SPFresh build vector count does not match its version map");
+                    if (static_cast<SizeType>(postingListSize.size()) != p_headIndex->GetNumSamples())
+                        throw std::runtime_error("SPFresh build posting count does not match its heads");
+                    LOG(Helper::LogLevel::LL_Info, "SPFresh: writing %zu postings to RocksDB\n", postingListSize.size());
+                    BeginBulkLoad();
+                    for (SizeType postingId = 0; postingId < static_cast<SizeType>(postingListSize.size()); ++postingId) {
+                        std::string posting(static_cast<size_t>(m_vectorInfoSize) * postingListSize[postingId], '\0');
+                        char* ptr = posting.data();
+                        std::size_t selectIdx = selections.lower_bound(postingId);
+                        for (int j = 0; j < postingListSize[postingId]; ++j, ++selectIdx) {
+                            if (selections[selectIdx].node != postingId)
+                                throw std::runtime_error("SPFresh build selection does not match its posting");
+                            const SizeType id = selections[selectIdx].tonode;
+                            Serialize(ptr, id, m_versionMap->GetVersion(id), fullVectors->GetVector(id));
+                            ptr += m_vectorInfoSize;
+                        }
+                        GetWritePosting(postingId, posting, true);
+                    }
+                    FinishBulkLoad();
+                    return true;
+                });
+        }
+
+        // Assigns every vector the reader yields to up to ReplicaCount heads of p_headIndex
+        // (RNG rule), cuts oversized postings and hands the result to p_write. Vectors listed
+        // in the head ID file are left out, as SPANN does when heads are excluded.
+        bool AssignPostings(std::shared_ptr<Helper::VectorSetReader>& p_reader, std::shared_ptr<VectorIndex> p_headIndex, SizeType upperBound,
+            const std::function<bool(SizeType, std::vector<int>&, Selection&, std::shared_ptr<VectorSet>)>& p_write) {
             int numThreads = m_opt->m_iSSDNumberOfThreads;
             int candidateNum = m_opt->m_internalResultNum;
             std::unordered_set<SizeType> headVectorIDS;
@@ -1322,7 +1379,7 @@ namespace SPTAG::SPANN {
             SizeType batchSize = (fullCount + m_opt->m_batches - 1) / m_opt->m_batches;
 
             auto t1 = std::chrono::high_resolution_clock::now();
-            if (p_opt.m_batches > 1)
+            if (m_opt->m_batches > 1)
             {
                 if (selections.SaveBatch() != ErrorCode::Success)
                 {
@@ -1339,8 +1396,8 @@ namespace SPTAG::SPANN {
                     auto fullVectors = p_reader->GetVectorSet(start, end);
                     if (m_opt->m_distCalcMethod == DistCalcMethod::Cosine && !p_reader->IsNormalized()) fullVectors->Normalize(m_opt->m_iSSDNumberOfThreads);
 
-                    if (p_opt.m_batches > 1) {
-                        if (selections.LoadBatch(static_cast<size_t>(start) * p_opt.m_replicaCount, static_cast<size_t>(end) * p_opt.m_replicaCount) != ErrorCode::Success)
+                    if (m_opt->m_batches > 1) {
+                        if (selections.LoadBatch(static_cast<size_t>(start) * m_opt->m_replicaCount, static_cast<size_t>(end) * m_opt->m_replicaCount) != ErrorCode::Success)
                         {
                             return false;
                         }
@@ -1383,7 +1440,7 @@ namespace SPTAG::SPANN {
                         }
                     }
 
-                    if (p_opt.m_batches > 1)
+                    if (m_opt->m_batches > 1)
                     {
                         if (selections.SaveBatch() != ErrorCode::Success)
                         {
@@ -1395,9 +1452,9 @@ namespace SPTAG::SPANN {
             auto t2 = std::chrono::high_resolution_clock::now();
             LOG(Helper::LogLevel::LL_Info, "Searching replicas ended. Search Time: %.2lf mins\n", ((double)std::chrono::duration_cast<std::chrono::seconds>(t2 - t1).count()) / 60.0);
 
-            if (p_opt.m_batches > 1)
+            if (m_opt->m_batches > 1)
             {
-                if (selections.LoadBatch(0, static_cast<size_t>(fullCount) * p_opt.m_replicaCount) != ErrorCode::Success)
+                if (selections.LoadBatch(0, static_cast<size_t>(fullCount) * m_opt->m_replicaCount) != ErrorCode::Success)
                 {
                     return false;
                 }
@@ -1499,23 +1556,8 @@ namespace SPTAG::SPANN {
             auto fullVectors = p_reader->GetVectorSet();
             if (m_opt->m_distCalcMethod == DistCalcMethod::Cosine && !p_reader->IsNormalized()) fullVectors->Normalize(m_opt->m_iSSDNumberOfThreads);
 
-            LOG(Helper::LogLevel::LL_Info, "SPFresh: initialize versionMap\n");
-            m_versionMap->Initialize(fullCount, p_headIndex->m_iDataBlockSize, p_headIndex->m_iDataCapacity);
-
-            LOG(Helper::LogLevel::LL_Info, "SPFresh: Writing values to DB\n");
-
             std::vector<int> postingListSize_int(postingListSize.begin(), postingListSize.end());
-
-            WriteDownAllPostingToDB(postingListSize_int, selections, fullVectors);
-
-            m_postingSizes.Initialize((SizeType)(postingListSize.size()), p_headIndex->m_iDataBlockSize, p_headIndex->m_iDataCapacity);
-            for (int i = 0; i < postingListSize.size(); i++) {
-                m_postingSizes.UpdateSize(i, postingListSize[i]);
-            }
-            LOG(Helper::LogLevel::LL_Info, "SPFresh: Writing SSD Info\n");
-            m_postingSizes.Save(m_opt->m_ssdInfoFile);
-            LOG(Helper::LogLevel::LL_Info, "SPFresh: save versionMap\n");
-            m_versionMap->Save(m_opt->m_deleteIDFile);
+            if (!p_write(fullCount, postingListSize_int, selections, fullVectors)) return false;
 
             auto t5 = std::chrono::high_resolution_clock::now();
             double elapsedSeconds = std::chrono::duration_cast<std::chrono::seconds>(t5 - t1).count();

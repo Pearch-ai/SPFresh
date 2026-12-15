@@ -65,6 +65,20 @@ tpsql_spfresh_status tpsql_spfresh_rebuild_ssd_from_files(
     const char* vector_paths,
     uint32_t vector_count);
 
+/* Build a live (RocksDB-backed) index in index_dir directly from the vectors, without a
+ * static SSD index. Checkpoint it with tpsql_spfresh_checkpoint_mutable[_config]. */
+tpsql_spfresh_status tpsql_spfresh_build_mutable(
+    tpsql_spfresh_index* index,
+    const void* vectors,
+    uint32_t vector_count,
+    uint64_t memory_bytes);
+
+tpsql_spfresh_status tpsql_spfresh_build_mutable_from_files(
+    tpsql_spfresh_index* index,
+    const char* vector_paths,
+    uint32_t vector_count,
+    uint64_t memory_bytes);
+
 tpsql_spfresh_status tpsql_spfresh_load_existing(tpsql_spfresh_index* index);
 
 tpsql_spfresh_status tpsql_spfresh_ensure_posting_mask_sidecar(tpsql_spfresh_index* index);

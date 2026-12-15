@@ -1316,6 +1316,108 @@ namespace SPTAG
         }
 
         template <typename T>
+        ErrorCode Index<T>::BuildMutable(const std::string& directory, SizeType vectorCount, std::uint64_t memoryBytes)
+        {
+            std::shared_ptr<Helper::ReaderOptions> vectorOptions(new Helper::ReaderOptions(m_options.m_valueType, m_options.m_dim, m_options.m_vectorType, m_options.m_vectorDelimiter, m_options.m_iSSDNumberOfThreads, false, m_options.m_loadAllVectors));
+            auto vectorReader = Helper::VectorSetReader::CreateInstance(vectorOptions);
+            if (m_options.m_vectorPath.empty() || vectorReader->LoadFile(m_options.m_vectorPath) != ErrorCode::Success)
+                throw std::runtime_error("SPFresh mutable build cannot read its vector files");
+            m_options.m_vectorSize = vectorCount;
+            return BuildMutableInternal(vectorReader, directory, vectorCount, memoryBytes);
+        }
+
+        template <typename T>
+        ErrorCode Index<T>::BuildMutable(const void* data, SizeType vectorCount, DimensionType dimension, const std::string& directory, std::uint64_t memoryBytes)
+        {
+            if (data == nullptr || vectorCount <= 0 || dimension <= 0) return ErrorCode::EmptyData;
+            ByteArray values = ByteArray::Alloc(sizeof(T) * static_cast<size_t>(vectorCount) * dimension);
+            memcpy(values.Data(), data, sizeof(T) * static_cast<size_t>(vectorCount) * dimension);
+            std::shared_ptr<VectorSet> vectorSet(new BasicVectorSet(values, GetEnumValueType<T>(), dimension, vectorCount));
+            if (m_options.m_distCalcMethod == DistCalcMethod::Cosine) vectorSet->Normalize(m_options.m_iSSDNumberOfThreads);
+            std::shared_ptr<Helper::VectorSetReader> vectorReader(new Helper::MemoryVectorReader(std::make_shared<Helper::ReaderOptions>(GetEnumValueType<T>(), dimension, VectorFileType::DEFAULT, m_options.m_vectorDelimiter, m_options.m_iSSDNumberOfThreads, true),
+                vectorSet));
+            m_options.m_valueType = GetEnumValueType<T>();
+            m_options.m_dim = dimension;
+            m_options.m_vectorSize = vectorCount;
+            return BuildMutableInternal(vectorReader, directory, vectorCount, memoryBytes);
+        }
+
+        // Builds a mutable index from scratch without a static SSD index: the heads are
+        // selected and built in a scratch folder, given the live capacity EnableMutable gives
+        // them, and every vector is assigned to its postings and written straight to RocksDB.
+        // The result is the same in-memory state EnableMutable leaves behind, so it is
+        // checkpointed and loaded the same way.
+        template <typename T>
+        ErrorCode Index<T>::BuildMutableInternal(std::shared_ptr<Helper::VectorSetReader>& p_reader, const std::string& directory, SizeType vectorCount, std::uint64_t memoryBytes)
+        {
+            if (m_options.m_useKV || m_options.m_useSPDK || m_pQuantizer || m_extraSearcher)
+                throw std::runtime_error("SPFresh mutable build requires a new unquantized index");
+            if (m_options.m_enableDataCompression || m_options.m_enableDeltaEncoding || m_options.m_enablePostingListRearrange)
+                throw std::runtime_error("SPFresh mutable build requires plain postings");
+            if (vectorCount <= 0) throw std::runtime_error("SPFresh mutable build requires vectors");
+            if (static_cast<std::uint64_t>(vectorCount) + (2UL << 20) > memoryBytes / 2)
+                throw std::runtime_error("SPFresh live metadata exceeds the indexer RAM budget");
+            const auto scratch = directory + "/heads";
+            std::filesystem::remove_all(scratch);
+            std::filesystem::create_directories(scratch);
+            const auto buildThreads = m_options.m_iSSDNumberOfThreads;
+            m_options.m_indexDirectory = scratch;
+            m_options.m_enableSSD = false;
+            if (BuildIndexInternal(p_reader) != ErrorCode::Success || m_index == nullptr)
+                throw std::runtime_error("SPFresh mutable head build failed");
+            m_bReady = false;
+            m_options.m_enableSSD = true;
+            if (!CheckHeadIndexType()) throw std::runtime_error("SPFresh mutable head has an unexpected type");
+            const auto heads = m_index->GetNumSamples();
+            if (static_cast<std::uint64_t>(vectorCount) + static_cast<std::uint64_t>(heads) * sizeof(int) + (2UL << 20) > memoryBytes / 2)
+                throw std::runtime_error("SPFresh live metadata exceeds the indexer RAM budget");
+            const auto headLimit = static_cast<int>(std::min<std::uint64_t>(MaxSize, heads + memoryBytes / 4 / (sizeof(T) * m_options.m_dim * 16 + 4096)));
+            const auto rows = std::max<std::uint64_t>(1, std::min<std::uint64_t>(4096, memoryBytes / 64 / (sizeof(T) * m_options.m_dim + 256)));
+            m_index->SetParameter("NumberOfThreads", std::to_string(buildThreads));
+            m_index->SetParameter("MaxCheck", std::to_string(m_options.m_maxCheck));
+            m_index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
+            m_index->SetParameter("DataBlockSize", std::to_string(rows));
+            m_index->SetParameter("DataCapacity", std::to_string(headLimit));
+            std::filesystem::create_directories(directory + "/seed");
+            if (m_index->SaveIndex(directory + "/seed") != ErrorCode::Success)
+                throw std::runtime_error("SPFresh mutable head preparation failed");
+            m_index.reset();
+            if (VectorIndex::LoadIndex(directory + "/seed", m_index) != ErrorCode::Success)
+                throw std::runtime_error("SPFresh mutable head reload failed");
+            m_index->SetParameter("NumberOfThreads", std::to_string(buildThreads));
+            m_index->UpdateIndex();
+            std::filesystem::remove_all(scratch);
+            m_options.m_indexDirectory = directory;
+            m_options.m_KVPath = directory + "/rocks";
+            m_options.m_deleteIDFile = directory + "/DeletedIDs.bin";
+            m_options.m_ssdInfoFile = directory + "/SSDInfo.bin";
+            m_options.m_datasetRowsInBlock = static_cast<int>(rows);
+            m_options.m_liveMemoryBytes = memoryBytes;
+            m_options.m_synchronousUpdates = true;
+            m_options.m_liveHeadLimit = headLimit;
+            m_options.m_datasetCapacity = static_cast<int>(std::min<std::uint64_t>(MaxSize, vectorCount + memoryBytes / 4));
+            m_options.m_update = true;
+            m_options.m_useKV = true;
+            m_options.m_excludehead = false;
+            m_options.m_vectorSize = vectorCount;
+            m_versionMap.Initialize(vectorCount, static_cast<int>(rows), m_options.m_datasetCapacity);
+            auto mutableIndex = std::make_shared<ExtraDynamicSearcher<T>>(
+                m_options.m_KVPath.c_str(), m_options.m_dim,
+                std::max<int>(2, m_options.m_postingPageLimit * PageSize / (sizeof(T) * m_options.m_dim + sizeof(int) + 1)),
+                false, m_options.m_latencyLimit, m_options.m_mergeThreshold, false, 64, 3, memoryBytes);
+            mutableIndex->InitializeMutable(m_options, m_versionMap, m_index);
+            omp_set_num_threads(buildThreads);
+            if (!mutableIndex->BuildMutablePostings(p_reader, m_index, vectorCount))
+                throw std::runtime_error("SPFresh mutable posting build failed");
+            m_options.m_iSSDNumberOfThreads = 1;
+            m_index->SetParameter("NumberOfThreads", "1");
+            m_index->UpdateIndex();
+            m_extraSearcher = std::move(mutableIndex);
+            m_bReady = true;
+            return ErrorCode::Success;
+        }
+
+        template <typename T>
         ErrorCode Index<T>::AppendMutable(const void* data, SizeType vectorId)
         {
             if (!m_options.m_synchronousUpdates || vectorId != m_versionMap.GetVectorNum())

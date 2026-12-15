@@ -466,6 +466,86 @@ tpsql_spfresh_status build_spann_from_files(
 }
 
 template <typename T>
+SPTAG::ErrorCode build_mutable_typed(
+    const std::shared_ptr<SPTAG::VectorIndex>& index,
+    const std::string& directory,
+    const void* vectors,
+    uint32_t vector_count,
+    uint32_t dimension,
+    uint64_t memory_bytes)
+{
+    auto spann = std::dynamic_pointer_cast<SPTAG::SPANN::Index<T>>(index);
+    if (spann == nullptr) return SPTAG::ErrorCode::Undefined;
+    const auto count = static_cast<SPTAG::SizeType>(vector_count);
+    if (vectors != nullptr) {
+        return spann->BuildMutable(
+            vectors, count, static_cast<SPTAG::DimensionType>(dimension), directory, memory_bytes);
+    }
+    return spann->BuildMutable(directory, count, memory_bytes);
+}
+
+// Builds a live (RocksDB-backed) index in handle->index_dir straight from the vectors,
+// without writing a static SSD index first. Exactly one of vectors and vector_paths is set.
+tpsql_spfresh_status build_mutable_spann(
+    tpsql_spfresh_index* handle,
+    const void* vectors,
+    const char* vector_paths,
+    uint32_t vector_count,
+    uint64_t memory_bytes)
+{
+    const bool has_paths = vector_paths != nullptr && vector_paths[0] != '\0';
+    if (handle == nullptr || vector_count == 0 || vector_count >= static_cast<uint32_t>(INT_MAX)
+        || handle->dimension == 0 || memory_bytes < (16UL << 20)
+        || (vectors == nullptr) == !has_paths) {
+        return set_error(handle, TPSQL_SPFRESH_INVALID_ARGUMENT, "invalid SPFresh live build arguments");
+    }
+
+    try {
+        std::filesystem::create_directories(handle->index_dir);
+        auto index = SPTAG::VectorIndex::CreateInstance(
+            SPTAG::IndexAlgoType::SPANN,
+            native_value_type(handle->value_type));
+        if (index == nullptr) {
+            return set_error(handle, TPSQL_SPFRESH_BUILD_FAILED, "failed to create SPFresh index");
+        }
+        if (!configure_spann(
+                index,
+                handle->index_dir,
+                handle->dimension,
+                handle->distance,
+                handle->build_threads,
+                false,
+                has_paths ? vector_paths : nullptr,
+                vector_count,
+                handle->ssd_batches,
+                handle->head_vector_count,
+                handle->search_internal_result_num,
+                handle->load_all_vectors)) {
+            return set_error(handle, TPSQL_SPFRESH_BUILD_FAILED, "failed to configure SPFresh index");
+        }
+        const SPTAG::ErrorCode status = handle->value_type == TPSQL_SPFRESH_INT8
+            ? build_mutable_typed<std::int8_t>(
+                index, handle->index_dir, vectors, vector_count, handle->dimension, memory_bytes)
+            : build_mutable_typed<float>(
+                index, handle->index_dir, vectors, vector_count, handle->dimension, memory_bytes);
+        if (status != SPTAG::ErrorCode::Success) {
+            return set_error(
+                handle,
+                TPSQL_SPFRESH_BUILD_FAILED,
+                "SPFresh live BuildMutable failed with error code " + std::to_string(static_cast<int>(status)));
+        }
+        handle->index = std::move(index);
+        handle->mutable_storage = true;
+        bridge_error.clear();
+        return TPSQL_SPFRESH_OK;
+    } catch (const std::exception& error) {
+        return set_error(handle, TPSQL_SPFRESH_EXCEPTION, error.what());
+    } catch (...) {
+        return set_error(handle, TPSQL_SPFRESH_EXCEPTION, "unknown SPFresh live build exception");
+    }
+}
+
+template <typename T>
 SPTAG::ErrorCode search_spann(
     const std::shared_ptr<SPTAG::VectorIndex>& index,
     SPTAG::QueryResult& result,
@@ -560,6 +640,27 @@ extern "C" tpsql_spfresh_status tpsql_spfresh_rebuild_ssd_from_files(
     uint32_t vector_count)
 {
     return build_spann_from_files(handle, vector_paths, vector_count, true);
+}
+
+extern "C" tpsql_spfresh_status tpsql_spfresh_build_mutable(
+    tpsql_spfresh_index* handle,
+    const void* vectors,
+    uint32_t vector_count,
+    uint64_t memory_bytes)
+{
+    if (vectors == nullptr) {
+        return set_error(handle, TPSQL_SPFRESH_INVALID_ARGUMENT, "invalid SPFresh live build arguments");
+    }
+    return build_mutable_spann(handle, vectors, nullptr, vector_count, memory_bytes);
+}
+
+extern "C" tpsql_spfresh_status tpsql_spfresh_build_mutable_from_files(
+    tpsql_spfresh_index* handle,
+    const char* vector_paths,
+    uint32_t vector_count,
+    uint64_t memory_bytes)
+{
+    return build_mutable_spann(handle, nullptr, vector_paths, vector_count, memory_bytes);
 }
 
 extern "C" tpsql_spfresh_status tpsql_spfresh_load_existing(tpsql_spfresh_index* handle)

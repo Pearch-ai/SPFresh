@@ -134,6 +134,8 @@ namespace SPTAG
                 SearchStats* p_stats = nullptr, std::set<int>* truth = nullptr, std::map<int, std::set<int>>* found = nullptr) const;
             ErrorCode UpdateIndex();
             ErrorCode EnableMutable(const std::string& directory, SizeType vectorCount, std::uint64_t memoryBytes);
+            ErrorCode BuildMutable(const std::string& directory, SizeType vectorCount, std::uint64_t memoryBytes);
+            ErrorCode BuildMutable(const void* data, SizeType vectorCount, DimensionType dimension, const std::string& directory, std::uint64_t memoryBytes);
             ErrorCode CheckpointMutable(const std::string& directory);
             ErrorCode CheckpointMutableConfig(const std::string& directory);
             ErrorCode AppendMutable(const void* data, SizeType vectorId);
@@ -168,6 +170,7 @@ namespace SPTAG
             bool SelectHeadInternal(std::shared_ptr<Helper::VectorSetReader>& p_reader);
 
             ErrorCode BuildIndexInternal(std::shared_ptr<Helper::VectorSetReader>& p_reader);
+            ErrorCode BuildMutableInternal(std::shared_ptr<Helper::VectorSetReader>& p_reader, const std::string& directory, SizeType vectorCount, std::uint64_t memoryBytes);
             ErrorCode SearchIndexInternal(QueryResult& p_query, const IVectorFilter* p_filter, const std::uint64_t* p_filterBits, std::size_t p_filterWordCount, bool p_searchDeleted) const;
             ErrorCode SearchDiskIndexInternal(QueryResult& p_query, const IVectorFilter* p_filter, const std::uint64_t* p_filterBits, std::size_t p_filterWordCount, SearchStats* p_stats) const;
 
